@@ -816,12 +816,14 @@ module Skaidb
       @dial_use = database.to_s.empty? ? nil : %("#{database.to_s.gsub('"', '""')}")
       @session_use = @dial_use
       # The session's settings, as the statements every dial sends again
-      # after the database: the last SET CONSISTENCY and the last SET SCAN
-      # BUDGET the server accepted, nil when none is in force (never set, or
-      # cleared with DEFAULT). They live on the server's session like the
+      # after the database: the last SET CONSISTENCY, the last SET SCAN
+      # BUDGET and the last SET SEARCH WAIT ON the server accepted, nil when
+      # none is in force (never set, or cleared with DEFAULT — or, for the
+      # search wait, OFF). They live on the server's session like the
       # database does: a new connection starts without them.
       @session_consistency = nil
       @session_scan_budget = nil
+      @session_search_wait = nil
       # The socket was dialled for a USE statement, without entering the
       # noted database first (see restore_session): until that USE is
       # accepted its session is in the default database, not in the one
@@ -923,12 +925,13 @@ module Skaidb
 
     # What a session is besides its socket, put back on a new one before
     # anything else is sent: the database the session was last in, then the
-    # consistency override, then the scan budget — each only when one is
-    # noted (see following). A new connection starts in the default database
-    # with neither setting, so without this the statement that follows a
-    # member's restart would read another database's table of the same
-    # name, at the request's own consistency, with the scan limit the
-    # application had set silently gone.
+    # consistency override, then the scan budget, then the search wait —
+    # each only when one is noted (see following). A new connection starts
+    # in the default database with none of these settings, so without this
+    # the statement that follows a member's restart would read another
+    # database's table of the same name, at the request's own consistency,
+    # with the scan limit the application had set silently gone, and a
+    # write would answer before its rows were searchable.
     #
     # If the server refuses one of them the dial has failed, and its error
     # is the statement's: nothing runs in another database, or under other
@@ -946,6 +949,7 @@ module Skaidb
       session_statement("USE #{@session_use}") if @session_use && enter_database
       session_statement(@session_consistency) if @session_consistency
       session_statement(@session_scan_budget) if @session_scan_budget
+      session_statement(@session_search_wait) if @session_search_wait
     end
 
     # One statement of a dial's own, on the socket just dialled: sent as it
@@ -1009,6 +1013,20 @@ module Skaidb
     # Override the default consistency level for subsequent queries.
     def consistency=(value)
       @consistency = Consistency.resolve(value)
+    end
+
+    # Turn the session's search wait on or off: sends +SET SEARCH WAIT ON+
+    # when +on+ is truthy, +SET SEARCH WAIT DEFAULT+ otherwise. With it on,
+    # this connection's INSERT, UPDATE and DELETE outside a transaction
+    # answer only once their rows are searchable (up to the statement
+    # timeout); a write whose wait fell short raises QueryError ("search
+    # wait not met: the write is applied, …") — the write is applied. It
+    # has no effect inside a transaction. This method and the statement are
+    # one setting: either one replaces the other, and a re-dial sends the
+    # one in force again.
+    # @return [Result]
+    def set_search_wait(on) # rubocop:disable Naming/AccessorMethodName
+      exec(on ? "SET SEARCH WAIT ON" : "SET SEARCH WAIT DEFAULT")
     end
 
     # Execute a statement with no parameters.
@@ -1294,8 +1312,8 @@ module Skaidb
       # be bound is refused without a round trip (or a re-dial).
       req = stream_request(sql, params, level)
       # A statement that changes the session (USE, SET CONSISTENCY, SET
-      # SCAN BUDGET, BEGIN, COMMIT, ROLLBACK) is followed here as it is
-      # from exec. One with parameters is none.
+      # SCAN BUDGET, SET SEARCH WAIT, BEGIN, COMMIT, ROLLBACK) is followed
+      # here as it is from exec. One with parameters is none.
       change = params.empty? ? session_change(sql.to_s) : nil
       ended = end_lost_transaction(change)
       return ended if ended
@@ -1577,9 +1595,9 @@ module Skaidb
     # Internal, for Pool: the connection comes back from a borrower, and the
     # next one must find it as a new connection would be — no transaction
     # open, in the database it was opened in (+database:+, or +default+,
-    # where every session starts), with no scan budget and no consistency
-    # override. What the notes say the borrower changed is put back, in
-    # that order, and only that: a borrower that changed nothing costs no
+    # where every session starts), with no scan budget, no search wait and
+    # no consistency override. What the notes say the borrower changed is
+    # put back, in that order, and only that: a borrower that changed nothing costs no
     # round trip. The notes are back to the dial's own with it, so a re-dial
     # under the next borrower restores this state and not the last
     # borrower's.
@@ -1591,7 +1609,8 @@ module Skaidb
     # dialled again for this: there is nothing on a new one to put back.
     def reset_session
       return false unless usable?
-      return true unless @transaction || @session_use != @dial_use || @session_scan_budget || @session_consistency
+      return true unless @transaction || @session_use != @dial_use || @session_scan_budget ||
+                         @session_search_wait || @session_consistency
       return false if lost_while_idle?
 
       exec("ROLLBACK") if @transaction
@@ -1600,6 +1619,7 @@ module Skaidb
         @session_use = @dial_use
       end
       exec("SET SCAN BUDGET DEFAULT") if @session_scan_budget
+      exec("SET SEARCH WAIT DEFAULT") if @session_search_wait
       exec("SET CONSISTENCY DEFAULT") if @session_consistency
       usable?
     rescue Error
@@ -2000,18 +2020,20 @@ module Skaidb
     # Exactly +COMMIT [TRANSACTION]+ or +ROLLBACK [TRANSACTION]+, with an
     # optional +;+.
     END_STATEMENT = /\A\s*(COMMIT|ROLLBACK)(?:\s+TRANSACTION)?\s*;?\s*\z/i.freeze
-    # One statement whose first words are +SET CONSISTENCY+, or +SET SCAN
-    # BUDGET+, with an optional +;+ (a second +;+ would be a second
-    # statement). What follows the keywords is the server's to read — but
-    # for +DEFAULT+, which clears the setting.
-    SET_STATEMENT = /\A\s*(SET\s+(CONSISTENCY|SCAN\s+BUDGET)(?![[:alnum:]_])[^;]*?)\s*;?\s*\z/i.freeze
-    SET_DEFAULT = /\ASET\s+(?:CONSISTENCY|SCAN\s+BUDGET)\s+DEFAULT(?![[:alnum:]_])/i.freeze
+    # One statement whose first words are +SET CONSISTENCY+, +SET SCAN
+    # BUDGET+ or +SET SEARCH WAIT+, with an optional +;+ (a second +;+ would
+    # be a second statement). What follows the keywords is the server's to
+    # read — but for +DEFAULT+, which clears the setting, and for the search
+    # wait's +OFF+, which clears it too.
+    SET_STATEMENT = /\A\s*(SET\s+(CONSISTENCY|SCAN\s+BUDGET|SEARCH\s+WAIT)(?![[:alnum:]_])[^;]*?)\s*;?\s*\z/i.freeze
+    SET_DEFAULT = /\ASET\s+(?:(?:CONSISTENCY|SCAN\s+BUDGET|SEARCH\s+WAIT)\s+DEFAULT|SEARCH\s+WAIT\s+OFF)(?![[:alnum:]_])/i.freeze
+    SET_KINDS = { "CONSISTENCY" => :consistency, "SCAN" => :scan_budget, "SEARCH" => :search_wait }.freeze
     # A +--+ comment, which the server skips to the end of its line — or a
     # double-quoted name or single-quoted string, inside which two dashes are
     # not a comment (an unclosed quote runs to the end of the text).
     COMMENT_OR_QUOTED = /"[^"]*(?:"|\z)|'[^']*(?:'|\z)|--[^\n]*/.freeze
     private_constant :USE_STATEMENT, :BEGIN_STATEMENT, :END_STATEMENT, :SET_STATEMENT, :SET_DEFAULT,
-                     :COMMENT_OR_QUOTED
+                     :SET_KINDS, :COMMENT_OR_QUOTED
 
     # What +sql+ changes of the session state the driver keeps a note of,
     # as [kind, value] — or nil, for every other statement and for text
@@ -2019,10 +2041,11 @@ module Skaidb
     #
     # - [:use, name] — +USE [DATABASE] <name>+: the session moves to that
     #   database. The name is kept as it was written.
-    # - [:consistency, statement], [:scan_budget, statement] — +SET
-    #   CONSISTENCY …+, +SET SCAN BUDGET …+: the statement is the setting in
-    #   force from now on, kept as written without its comments; nil when
-    #   it is +… DEFAULT+, which clears the setting.
+    # - [:consistency, statement], [:scan_budget, statement],
+    #   [:search_wait, statement] — +SET CONSISTENCY …+, +SET SCAN BUDGET …+,
+    #   +SET SEARCH WAIT …+: the statement is the setting in force from now
+    #   on, kept as written without its comments; nil when it is
+    #   +… DEFAULT+ (or +SET SEARCH WAIT OFF+), which clears the setting.
     # - [:begin, nil] — a statement whose first word is +BEGIN+: a
     #   transaction opens.
     # - [:commit, nil], [:rollback, nil] — it ends.
@@ -2034,7 +2057,7 @@ module Skaidb
       text = sql.gsub(COMMENT_OR_QUOTED) { |part| part.start_with?("--") ? "" : part }
       if (m = USE_STATEMENT.match(text)) then [:use, m[1]]
       elsif (m = SET_STATEMENT.match(text))
-        [m[2].casecmp?("CONSISTENCY") ? :consistency : :scan_budget, SET_DEFAULT.match?(m[1]) ? nil : m[1]]
+        [SET_KINDS.fetch(m[2][/\A[[:alpha:]]+/].upcase), SET_DEFAULT.match?(m[1]) ? nil : m[1]]
       elsif BEGIN_STATEMENT.match?(text) then [:begin, nil]
       elsif (m = END_STATEMENT.match(text)) then [m[1].downcase.to_sym, nil]
       end
@@ -2086,6 +2109,7 @@ module Skaidb
           @unentered = false
         when :consistency then @session_consistency = value
         when :scan_budget then @session_scan_budget = value
+        when :search_wait then @session_search_wait = value
         when :begin then @transaction = true
         else @transaction = false
         end
@@ -2355,7 +2379,8 @@ module Skaidb
   #
   # Every borrower gets the pool's own session state: the pool's database
   # (+database:+, or +default+ when it names none), no transaction open, no
-  # consistency override and no scan budget of an earlier borrower. What a
+  # consistency override, no scan budget and no search wait of an earlier
+  # borrower. What a
   # borrower changed is put back when the connection is returned (see
   # checkin), and a connection that cannot be put back is closed.
   #
@@ -2547,8 +2572,8 @@ module Skaidb
     #
     # A connection the pool keeps is first put back in the pool's own
     # session state (Connection#reset_session): whatever its borrower left
-    # — a transaction open, another database, a scan budget, a consistency
-    # override — the next borrower gets a session in the pool's database
+    # — a transaction open, another database, a scan budget, a search wait,
+    # a consistency override — the next borrower gets a session in the pool's database
     # with none of it. That takes round trips only when the borrower
     # changed something, and a connection that cannot be put back is closed.
     def checkin(conn)

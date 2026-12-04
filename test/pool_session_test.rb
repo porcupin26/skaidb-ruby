@@ -3,7 +3,7 @@
 # A pooled connection reaches each borrower in the pool's own session state:
 # in the pool's database (its database: option, or `default`, where every
 # new connection starts), with no transaction open and with no consistency
-# override or scan budget of an earlier borrower. What a borrower changed,
+# override, scan budget or search wait of an earlier borrower. What a borrower changed,
 # the pool puts back when the connection is returned — only that, so a
 # borrower that changed nothing costs no round trip — and a connection it
 # cannot put back is closed. Asserted by the statements the fake server
@@ -18,7 +18,8 @@ class PoolSessionTest < Minitest::Test
   INSERT = "INSERT INTO notes (id) VALUES (1)"
   BUDGET = "SET SCAN BUDGET ROWS 1"
   ALL = "SET CONSISTENCY ALL"
-  BACK = ["SET SCAN BUDGET DEFAULT", "SET CONSISTENCY DEFAULT"].freeze
+  WAIT = "SET SEARCH WAIT ON"
+  BACK = ["SET SCAN BUDGET DEFAULT", "SET SEARCH WAIT DEFAULT", "SET CONSISTENCY DEFAULT"].freeze
 
   # USE, SET, BEGIN, COMMIT and ROLLBACK acknowledged, the two statements
   # answered; +overrides+ replace or add statements.
@@ -51,6 +52,7 @@ class PoolSessionTest < Minitest::Test
     pool.with do |c|
       c.exec("USE other")
       c.exec(BUDGET)
+      c.exec(WAIT)
       c.exec(ALL)
       c
     end
@@ -65,8 +67,8 @@ class PoolSessionTest < Minitest::Test
         first = first_borrower(pool)
         opened = database ? [home] : []
         # put back when the connection came back: the database, then the
-        # scan budget, then the consistency
-        assert_equal opened + ["USE other", BUDGET, ALL, home, *BACK], arrived(srv, 1), what
+        # scan budget, then the search wait, then the consistency
+        assert_equal opened + ["USE other", BUDGET, WAIT, ALL, home, *BACK], arrived(srv, 1), what
         pool.with do |c|
           assert_same first, c, what # the same connection, handed out again
           assert_equal 3, c.exec(COUNT)[0]["count"], what
@@ -74,7 +76,7 @@ class PoolSessionTest < Minitest::Test
         # ... so the second borrower's statement ran in the pool's
         # database, under no borrower's settings — and with nothing to put
         # back after it, at no round trip more
-        assert_equal opened + ["USE other", BUDGET, ALL, home, *BACK, COUNT], arrived(srv, 1), what
+        assert_equal opened + ["USE other", BUDGET, WAIT, ALL, home, *BACK, COUNT], arrived(srv, 1), what
         assert_equal 1, srv.connections, what
         pool.close
       end
@@ -113,6 +115,7 @@ class PoolSessionTest < Minitest::Test
       # an older server has no SET CONSISTENCY DEFAULT
       "SET CONSISTENCY DEFAULT" => F.error("parse error: SET CONSISTENCY takes ONE, QUORUM, or ALL"),
       "SET SCAN BUDGET DEFAULT" => F.error("not now"),
+      "SET SEARCH WAIT DEFAULT" => F.error("parse error: unknown setting SEARCH WAIT"),
       "USE default" => F.error(%(database "default" is not available))
     }
     refusals.each do |statement, refusal|
@@ -131,6 +134,31 @@ class PoolSessionTest < Minitest::Test
         assert_equal 2, srv.connections, statement
         pool.close
       end
+    end
+  end
+
+  def test_a_borrowers_search_wait_is_put_back_with_one_statement
+    with_server do |srv|
+      srv.handler = handler
+      pool = pool_for(srv, database: "app")
+      pool.with { |c| c.set_search_wait(true) && c.exec(INSERT) }
+      assert_equal [WAIT, INSERT, "SET SEARCH WAIT DEFAULT"], arrived(srv, 1).drop(1)
+      # turned on and off again: nothing to put back
+      mark = arrived(srv, 1).length
+      pool.with do |c|
+        c.exec(WAIT)
+        c.exec("SET SEARCH WAIT OFF")
+      end
+      assert_equal [WAIT, "SET SEARCH WAIT OFF"], arrived(srv, 1).drop(mark)
+      # the next borrower's re-dial does not bring an earlier borrower's back
+      pool.with { |c| c.exec(WAIT) }
+      pool.with do |c|
+        restart(srv, c)
+        c.exec(INSERT)
+      end
+      assert_equal [%(USE "app"), INSERT], arrived(srv, 2)
+      assert_equal 1, pool.members[0][:idle]
+      pool.close
     end
   end
 

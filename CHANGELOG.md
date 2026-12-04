@@ -4,6 +4,29 @@ All notable changes to the skaidb Ruby driver. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **`SET SEARCH WAIT` is session state the connection keeps, and
+  `conn.set_search_wait(on)` sends it.** With `SET SEARCH WAIT ON` the
+  connection's `INSERT`, `UPDATE` and `DELETE` outside a transaction answer
+  only once their rows are searchable; a write whose wait fell short raises
+  `QueryError` (`… search wait not met: the write is applied, …`). The
+  connection notes the last `SET SEARCH WAIT ON` the server accepted, sent
+  with `exec`, `query`, `exec_params` without parameters or `stream`;
+  `SET SEARCH WAIT OFF` and `SET SEARCH WAIT DEFAULT` clear the note, and a
+  refused one changes nothing. A re-dial sends it again after the database,
+  the `SET CONSISTENCY` and the `SET SCAN BUDGET`, before the statement; a
+  new session that refuses it fails the statement. `set_search_wait(true)`
+  sends `SET SEARCH WAIT ON` and `set_search_wait(false)`
+  `SET SEARCH WAIT DEFAULT`: the method and the statement are one setting.
+  A pool puts a borrower's back with `SET SEARCH WAIT DEFAULT` (after
+  `SET SCAN BUDGET DEFAULT`, before `SET CONSISTENCY DEFAULT`), only when
+  one is in force. The search wait has no effect inside a transaction; turn
+  it on only once every member of the cluster runs a skaidb release that
+  knows `SET SEARCH WAIT`, since a re-dial to a member of an earlier
+  release has it, and every statement after it, refused.
+
 ## [1.5.2] - 2026-11-16
 
 ### Fixed

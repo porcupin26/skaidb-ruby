@@ -65,15 +65,16 @@ reaches each borrower
 - in the pool's database: its `database:` option, or `default` — the
   database every new connection starts in — when the pool names none;
 - with no transaction open;
-- with no `SET CONSISTENCY` override and no `SET SCAN BUDGET` of an earlier
-  borrower.
+- with no `SET CONSISTENCY` override, no `SET SCAN BUDGET` and no
+  `SET SEARCH WAIT` of an earlier borrower.
 
 What a borrower changed is put back when the connection is returned, before
 anyone else can get it: `ROLLBACK` for a transaction left open (a `BEGIN`
 with no `COMMIT` or `ROLLBACK` after it), `USE <the pool's database>`,
-`SET SCAN BUDGET DEFAULT`, `SET CONSISTENCY DEFAULT` — only the ones the
-borrower's statements made necessary, so a borrower that changed nothing
-costs no round trip. A connection that cannot be put back is closed instead
+`SET SCAN BUDGET DEFAULT`, `SET SEARCH WAIT DEFAULT`,
+`SET CONSISTENCY DEFAULT` — only the ones the borrower's statements made
+necessary, so a borrower that changed nothing costs no round trip (nor one
+that turned the search wait on and off again). A connection that cannot be put back is closed instead
 of kept: one of the statements was refused (a server before 0.349 has no
 `SET CONSISTENCY DEFAULT`), or the connection is gone. While a borrower
 holds a connection, its own `USE` and settings follow it across re-dials as

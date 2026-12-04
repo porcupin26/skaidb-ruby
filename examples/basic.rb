@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
-# Connect, create a table, insert with typed parameters, query, clean up.
+# Connect, create a table, insert with typed parameters, query, search a row
+# right after writing it (SET SEARCH WAIT), clean up.
 #
 #   ruby examples/basic.rb [host] [port] [user] [password] [database]
 $LOAD_PATH.unshift(File.expand_path("../lib", __dir__))
@@ -33,5 +34,17 @@ Skaidb.connect(host: host, port: port, user: user, password: pw, database: db) d
   updated = conn.exec_params("UPDATE people SET age = $1 WHERE id = $2", [37, 1])
   puts "updated #{updated.cmd_tuples} row(s)"
 
+  # A search right after a write: with the search wait on, the INSERT is
+  # answered only once its row is searchable, so the MATCH finds it. The
+  # connection keeps the setting across a re-dial; set_search_wait(false)
+  # (or `SET SEARCH WAIT DEFAULT`) turns it off.
+  conn.exec("CREATE SEARCH INDEX people_fts ON people (name)")
+  conn.set_search_wait(true)
+  conn.exec_params("INSERT INTO people (id, name, age, tags) VALUES ($1, $2, $3, $4)", [4, "Grace", 85, []])
+  found = conn.exec_params("SELECT id, name FROM people WHERE MATCH(name, $1)", ["grace"])
+  puts "searchable at once: #{found.rows.inspect}"
+  conn.set_search_wait(false)
+
+  conn.exec("DROP SEARCH INDEX people_fts")
   conn.exec("DROP TABLE people")
 end

@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
-# Session settings across a re-dial. SET CONSISTENCY and SET SCAN BUDGET
-# are state of the server's session, like the database: a new connection
-# starts without them. The driver notes the last one of each kind the
+# Session settings across a re-dial. SET CONSISTENCY, SET SCAN BUDGET and
+# SET SEARCH WAIT are state of the server's session, like the database: a
+# new connection starts without them. The driver notes the last one of each kind the
 # server accepted and sends it again on every dial — after the database,
 # before the statement — so a statement never runs under other settings
 # than the application set. Asserted by the statements the fake server
@@ -126,7 +126,10 @@ class SessionSettingsTest < Minitest::Test
       "SET SCAN BUDGET ROWS 1" => "SET SCAN BUDGET ROWS 1",
       "set scan budget rows 10 bytes 2000 ;" => "set scan budget rows 10 bytes 2000",
       "SET SCAN BUDGET BYTES 2000 ROWS 10" => "SET SCAN BUDGET BYTES 2000 ROWS 10",
-      "SET SCAN BUDGET ROWS 1 -- small\n-- on purpose\n;" => "SET SCAN BUDGET ROWS 1"
+      "SET SCAN BUDGET ROWS 1 -- small\n-- on purpose\n;" => "SET SCAN BUDGET ROWS 1",
+      "SET SEARCH WAIT ON" => "SET SEARCH WAIT ON",
+      "  set search wait on ;  " => "set search wait on",
+      "-- searchable writes\nSET  SEARCH  WAIT  On -- please" => "SET  SEARCH  WAIT  On"
     }
     senders = {
       "exec" => ->(c, sql) { c.exec(sql) },
@@ -155,7 +158,8 @@ class SessionSettingsTest < Minitest::Test
     with_server do |srv|
       not_one = ["SET CONSISTENCY ALL; SET SCAN BUDGET ROWS 1", "-- SET CONSISTENCY ALL", "SELECT 'SET CONSISTENCY ALL'",
                  "SET CONSISTENCYX ALL", "SET SCAN BUDGETS ROWS 1", "SET SCAN ROWS 1", "SET CONFIG storage.x = 1",
-                 "SET -- CONSISTENCY ALL"]
+                 "SET -- CONSISTENCY ALL", "SET SEARCH WAITS ON", "SET SEARCH ON", "SET SEARCH WAIT ON; SELECT 1",
+                 "SELECT 'SET SEARCH WAIT ON'"]
       srv.handler = handler(not_one.to_h { |sql| [sql, F.ddl] })
       c = connect(srv)
       not_one.each { |sql| c.exec(sql) }
@@ -215,6 +219,130 @@ class SessionSettingsTest < Minitest::Test
       restart(srv, c)
       assert_equal 2, c.exec("SELECT level")[0]["c"]
       assert_equal ["SELECT level"], arrived(srv, 2) # no statement is needed to restore it
+      c.close
+    end
+  end
+
+  # ---- the search wait -----------------------------------------------------
+
+  WAIT = "SET SEARCH WAIT ON"
+
+  def test_the_search_wait_is_sent_again_after_the_consistency_and_the_scan_budget
+    with_server do |srv|
+      srv.handler = handler
+      c = connect(srv, database: "app")
+      c.exec(WAIT)
+      c.exec(BUDGET)
+      c.exec(ALL)
+      restart(srv, c)
+      c.exec(INSERT)
+      # the database, the consistency, the scan budget, the search wait — then the statement
+      assert_equal [%(USE "app"), ALL, BUDGET, WAIT, INSERT], arrived(srv, 2)
+      c.close
+    end
+  end
+
+  def test_the_search_wait_alone_is_sent_again
+    with_server do |srv|
+      srv.handler = handler
+      c = connect(srv)
+      c.exec("set search wait on; -- writes wait for search")
+      restart(srv, c)
+      c.exec(INSERT)
+      assert_equal ["set search wait on", INSERT], arrived(srv, 2)
+      c.close
+    end
+  end
+
+  def test_search_wait_off_and_default_clear_it
+    ["SET SEARCH WAIT OFF", "SET SEARCH WAIT DEFAULT", "set  search  wait  off ;", "SET SEARCH WAIT default -- the node's"].each do |off|
+      with_server do |srv|
+        srv.handler = handler
+        c = connect(srv)
+        c.exec(WAIT)
+        c.exec(off)
+        restart(srv, c)
+        c.exec(INSERT)
+        assert_equal [INSERT], arrived(srv, 2), off
+        c.close
+      end
+    end
+  end
+
+  def test_set_search_wait_and_the_statement_are_one_setting
+    with_server do |srv|
+      srv.handler = handler
+      c = connect(srv)
+      c.set_search_wait(true)
+      assert_equal [WAIT], arrived(srv, 1)
+      restart(srv, c)
+      c.exec(INSERT)
+      assert_equal [WAIT, INSERT], arrived(srv, 2)
+      # the method turns off what the statement turned on ...
+      c.exec(WAIT)
+      c.set_search_wait(false)
+      assert_equal "SET SEARCH WAIT DEFAULT", arrived(srv, 2).last
+      restart(srv, c)
+      c.exec(INSERT)
+      assert_equal [INSERT], arrived(srv, 3)
+      # ... and the statement what the method turned on
+      c.set_search_wait(true)
+      c.exec("SET SEARCH WAIT OFF")
+      restart(srv, c)
+      c.exec(INSERT)
+      assert_equal [INSERT], arrived(srv, 4)
+      c.close
+    end
+  end
+
+  def test_a_refused_search_wait_is_not_noted
+    with_server do |srv|
+      srv.handler = handler(WAIT => F.error("parse error: unknown setting SEARCH WAIT"))
+      c = connect(srv)
+      e = assert_raises(Skaidb::QueryError) { c.set_search_wait(true) }
+      assert_match(/unknown setting/, e.message)
+      restart(srv, c)
+      c.exec(INSERT)
+      assert_equal [INSERT], arrived(srv, 2)
+      c.close
+    end
+  end
+
+  def test_a_search_wait_the_new_session_refuses_fails_the_statement
+    with_server do |srv|
+      waits = 0
+      refused_once = ->(_req) { (waits += 1) == 2 ? F.error("parse error: unknown setting SEARCH WAIT") : F.ddl }
+      srv.handler = handler(WAIT => refused_once)
+      c = connect(srv)
+      c.exec(WAIT)
+      restart(srv, c)
+      e = assert_raises(Skaidb::QueryError) { c.exec(INSERT) }
+      assert_match(/unknown setting/, e.message)
+      assert_equal [WAIT], arrived(srv, 2) # the write did not run without the wait
+      c.exec(INSERT)
+      assert_equal [WAIT, INSERT], arrived(srv, 3)
+      c.close
+    end
+  end
+
+  def test_a_search_wait_lost_under_its_connection_can_be_sent_again
+    with_server do |srv|
+      sent = 0
+      lost_once = ->(_req) { (sent += 1) == 1 ? :close : F.ddl }
+      srv.handler = handler(WAIT => lost_once)
+      c = connect(srv)
+      c.exec(BUDGET)
+      assert_raises(Skaidb::ConnectionError) { c.set_search_wait(true) }
+      # whether the lost session took it is not known; the new one starts from the notes
+      c.set_search_wait(true) # sent again: it sets the same state again
+      c.exec(INSERT)
+      assert_equal [BUDGET, WAIT], arrived(srv, 1)
+      # the new session: the notes (the scan budget, no search wait), then the
+      # application's SET SEARCH WAIT ON, then the write
+      assert_equal [BUDGET, WAIT, INSERT], arrived(srv, 2)
+      restart(srv, c)
+      c.exec(INSERT)
+      assert_equal [BUDGET, WAIT, INSERT], arrived(srv, 3)
       c.close
     end
   end

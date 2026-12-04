@@ -185,6 +185,20 @@ nothing noted when it returns.
 
 - `consistency` / `consistency=` — the default level (`0`/`1`/`2`; the setter
   accepts anything `Consistency.resolve` does).
+- `set_search_wait(on) → Result` — sends `SET SEARCH WAIT ON` when `on` is
+  truthy, `SET SEARCH WAIT DEFAULT` otherwise. With the search wait on, the
+  connection's `INSERT`, `UPDATE` and `DELETE` outside a transaction answer
+  only once their rows are searchable (up to the statement timeout); a
+  write whose wait fell short raises `QueryError` (`cluster error: search
+  wait not met: the write is applied, …`) — the write is applied, only the
+  wait was not met. The method and a `SET SEARCH WAIT …` statement sent
+  with `exec` are one setting: whichever the server accepted last is in
+  force, and is sent again on a re-dial (see [Reconnect](#reconnect)).
+  It has no effect inside a transaction: neither the transaction's writes
+  nor its `COMMIT` wait. Turn it on only once every member of the cluster
+  runs a skaidb release that knows `SET SEARCH WAIT`: it is sent again on a
+  re-dialled connection, and a member of an earlier release refuses it — and
+  with it every statement after it on that connection.
 - `usable?` — `false` once closed, once a transport error broke the socket,
   a reply could not be read
   or a round trip was cut short with its reply outstanding, or while a
@@ -251,15 +265,20 @@ new session refuses leaves it in no database the application chose, so it
 is closed: the next statement dials again and fails as before, rather than
 running in the default database.
 
-**The settings** are the last `SET CONSISTENCY …` and the last
-`SET SCAN BUDGET …` statement the server accepted (from the same four
-calls; one note per kind, the statement kept as written without its `--`
-comments). They are sent after the database and before the statement, in
-that order, each only when one is in force: `SET CONSISTENCY DEFAULT` and
-`SET SCAN BUDGET DEFAULT` clear the note, and nothing is sent for a setting
-that was never made. A setting the new session refuses is raised to the
+**The settings** are the last `SET CONSISTENCY …`, the last
+`SET SCAN BUDGET …` and the last `SET SEARCH WAIT ON` statement the server
+accepted (from the same four calls, and `set_search_wait`; one note per
+kind, the statement kept as written without its `--` comments). They are
+sent after the database and before the statement, in that order, each only
+when one is in force: `SET CONSISTENCY DEFAULT`, `SET SCAN BUDGET DEFAULT`,
+`SET SEARCH WAIT OFF` and `SET SEARCH WAIT DEFAULT` clear the note, and
+nothing is sent for a setting that was never made. A setting statement
+lost under its connection (no answer read) is not noted, and is not sent
+again by the driver: whether that session took it is not known, so send
+it again — on the new connection it sets the same state again. A setting the new session refuses is raised to the
 statement that caused the re-dial, which is not sent: no statement runs at
-another consistency, or without the scan limit the application set. Text
+another consistency, without the scan limit, or without the search wait
+the application set. Text
 that is not exactly one such statement is not followed. (`consistency=` is
 not a session setting: it is the level each request carries, and needs no
 restoring.)
@@ -316,7 +335,7 @@ A thread-safe pool balanced across the cluster's members — see
   pool keeps is first put back in the pool's session state — `ROLLBACK` for
   a transaction its borrower left open, `USE` of the pool's database
   (`database:`, or `default`), `SET SCAN BUDGET DEFAULT`,
-  `SET CONSISTENCY DEFAULT`, each only if the borrower's statements made it
+  `SET SEARCH WAIT DEFAULT`, `SET CONSISTENCY DEFAULT`, each only if the borrower's statements made it
   necessary — and closed if one of them fails. See
   [pooling.md](pooling.md).
 - `members → Array<Hash>` — per member: `:endpoint`, `:canonical`, `:state`

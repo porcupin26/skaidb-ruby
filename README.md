@@ -94,7 +94,7 @@ end
 ## Table of contents
 
 - [Connecting](#connecting) — host/port, seeds and failover, `database:`,
-  timeout, TLS, consistency, health
+  search wait, timeout, TLS, consistency, health
 - [Statements and parameters](#statements-and-parameters) — `$1` binding,
   prepared statements, `exec_batch`
 - [Results](#results)
@@ -167,12 +167,39 @@ session's database is gone — dropped while the connection was down — a
 `USE` of another database is sent to the new session without the old one
 being entered first, so the connection can always be moved out of it.
 
-Session settings come back with it. The last `SET CONSISTENCY …` and the
-last `SET SCAN BUDGET …` the server accepted are sent again on the new
-socket, after the database and before the statement; one cleared with
-`… DEFAULT` is not. If the server refuses a setting there, the statement
-raises that error: it never runs under other settings than the ones you
-set.
+Session settings come back with it. The last `SET CONSISTENCY …`, the
+last `SET SCAN BUDGET …` and the last `SET SEARCH WAIT ON` the server
+accepted are sent again on the new socket, in that order, after the
+database and before the statement; one cleared with `… DEFAULT` (or
+`SET SEARCH WAIT OFF`) is not. If the server refuses a setting there, the
+statement raises that error: it never runs under other settings than the
+ones you set.
+
+### Search wait
+
+```ruby
+conn.set_search_wait(true)   # sends SET SEARCH WAIT ON
+conn.exec_params("INSERT INTO people (id, name) VALUES ($1, $2)", [4, "Grace"])
+conn.exec_params("SELECT id FROM people WHERE MATCH(name, $1)", ["grace"]) # finds it
+conn.set_search_wait(false)  # sends SET SEARCH WAIT DEFAULT
+```
+
+With `SET SEARCH WAIT ON` the connection's `INSERT`, `UPDATE` and `DELETE`
+outside a transaction answer only once their rows are searchable (the
+full-text search indexes committed on the members holding them), up to the
+statement timeout. A write whose wait fell short raises
+`Skaidb::QueryError` with a message starting `cluster error: search wait not
+met: the write is applied, …` — the write is applied; only the wait was not
+met. `SET SEARCH WAIT OFF` and `SET SEARCH WAIT DEFAULT` turn it off.
+`set_search_wait(true)` sends `SET SEARCH WAIT ON` and
+`set_search_wait(false)` sends `SET SEARCH WAIT DEFAULT`: the method and the
+statement are one setting, and the connection keeps whichever was accepted
+last across re-dials (see [Seeds and failover](#seeds-and-failover)).
+It has no effect inside a transaction: neither the transaction's writes
+nor its `COMMIT` wait. Turn it on only once every member of the cluster
+runs a skaidb release that knows `SET SEARCH WAIT`: it is sent again on a
+re-dialled connection, and a member of an earlier release refuses it — and
+with it every statement after it on that connection.
 
 ### Timeout
 
@@ -231,8 +258,8 @@ the server regardless of this setting.
 These are the level each request carries. A `SET CONSISTENCY { ONE | QUORUM
 | ALL }` statement is something else: it makes the server run every
 statement of the session at that level whatever the request says, until
-`SET CONSISTENCY DEFAULT` (server ≥ 0.349). The driver follows it, and
-`SET SCAN BUDGET`, across re-dials — see
+`SET CONSISTENCY DEFAULT` (server ≥ 0.349). The driver follows it,
+`SET SCAN BUDGET` and `SET SEARCH WAIT`, across re-dials — see
 [Seeds and failover](#seeds-and-failover).
 
 ### Health
@@ -385,10 +412,10 @@ trip) and replaced before it is handed out.
 
 Every borrower gets the pool's own session state: the pool's database
 (`database:`, or `default` when it names none), no transaction open, and no
-`SET CONSISTENCY` or `SET SCAN BUDGET` of an earlier borrower. Whatever a
-borrower changed is put back when the connection is returned — a `ROLLBACK`,
-a `USE`, a `SET … DEFAULT`, only the ones needed — and a connection that
-cannot be put back is closed.
+`SET CONSISTENCY`, `SET SCAN BUDGET` or `SET SEARCH WAIT` of an earlier
+borrower. Whatever a borrower changed is put back when the connection is
+returned — a `ROLLBACK`, a `USE`, a `SET … DEFAULT`, only the ones needed —
+and a connection that cannot be put back is closed.
 
 The pool spreads its connections across the members by the rules every skaidb
 driver shares
