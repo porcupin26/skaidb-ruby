@@ -6,6 +6,8 @@ All notable changes to the skaidb Ruby driver. The format follows
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-07
+
 ### Added
 - **`SET SEARCH WAIT` is session state the connection keeps, and
   `conn.set_search_wait(on)` sends it.** With `SET SEARCH WAIT ON` the
@@ -468,6 +470,7 @@ batches, a 2 500-row stream, error handling, and the `drivers` table showing
   because it is a bundled gem since Ruby 3.4.
 - The example moved to `examples/basic.rb`.
 
+[1.6.0]: https://github.com/porcupin26/skaidb-ruby/compare/v1.5.2...v1.6.0
 [1.5.2]: https://github.com/porcupin26/skaidb-ruby/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/porcupin26/skaidb-ruby/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/porcupin26/skaidb-ruby/compare/v1.4.1...v1.5.0
