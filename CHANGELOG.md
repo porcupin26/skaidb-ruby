@@ -6,6 +6,15 @@ All notable changes to the skaidb Ruby driver. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-31
+
+- `not_applied` means the server says it is safe to try again.
+  `under_replicated` means at least one replica accepted the write but
+  too few answered. Repeating a counter update can count it twice.
+  `partial_write` means earlier rows or batch entries may stand.
+
+- `QueryError#server_code` distinguishes uncertain and partial writes, refused reads and constraint failures without changing the server message.
+
 ## [1.6.0] - 2026-12-07
 
 ### Added
@@ -470,6 +479,7 @@ batches, a 2 500-row stream, error handling, and the `drivers` table showing
   because it is a bundled gem since Ruby 3.4.
 - The example moved to `examples/basic.rb`.
 
+[1.7.0]: https://github.com/porcupin26/skaidb-ruby/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/porcupin26/skaidb-ruby/compare/v1.5.2...v1.6.0
 [1.5.2]: https://github.com/porcupin26/skaidb-ruby/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/porcupin26/skaidb-ruby/compare/v1.5.0...v1.5.1

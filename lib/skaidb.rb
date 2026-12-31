@@ -40,7 +40,7 @@ end
 module Skaidb
   # The package version — the single source of truth. The gemspec reads it,
   # and it is what the driver reports to the server in the Hello frame.
-  VERSION = "1.6.0"
+  VERSION = "1.7.0"
 
   # Base class for every error raised by this driver.
   class Error < StandardError; end
@@ -51,7 +51,38 @@ module Skaidb
 
   # A statement failed (bad SQL, constraint violation, ...). The connection
   # stays usable for the next query.
-  class QueryError < Error; end
+  class QueryError < Error
+    # Classifies a server reply. A code alone never authorizes replaying a write.
+    def server_code
+      msg = message
+      if msg.start_with?("batch row ") && msg.end_with?(" rows applied before it)")
+        return "partial_write" unless msg.end_with?(" (0 rows applied before it)")
+
+        msg = msg.partition(": ").last
+      end
+      return "partial_write" if msg.include?("; rows of this statement that were written before that and stay: ") ||
+                                msg.include?("statement had already written part of its rows")
+
+      msg = msg.delete_prefix("cluster error: ")
+      return "outcome_unknown" if msg.start_with?("CAS outcome unknown:", "COMMIT outcome unknown:", "write outcome unknown:", "write quorum not met: 0/")
+      return "partial_write" if msg.start_with?("CAS partial outcome:")
+      return "under_replicated" if msg.start_with?("write quorum not met:")
+      return "applied" if msg.start_with?("CAS applied;", "search wait not met: the write is applied")
+      return "not_applied" if msg.include?("not applied; safe to retry") ||
+                              (msg.start_with?("COMMIT ") && msg.include?("nothing was applied"))
+      return "read_quorum" if msg.start_with?("read quorum not met:", "search incomplete:", "the members do not have the same rows for this search yet")
+      return "search_index_behind" if msg.start_with?("the search index is behind")
+      return "scan_budget" if msg.start_with?("resource limit: scan budget exceeded", "scan budget exceeded")
+      return "duplicate_key" if msg.start_with?("unique violation:")
+      return "check_violation" if msg.start_with?("check violation:")
+      return "not_ready" if msg.start_with?("unsupported: search index '") &&
+                            msg.end_with?("' is not served yet: this member is confirming at start-up whether it is resyncing — retry shortly")
+      return "not_ready" if msg.start_with?("resyncing:", "not ready:")
+      return "transaction_conflict" if msg.start_with?("transaction conflict:")
+
+      nil
+    end
+  end
 
   # The server refused a COMMIT because another writer changed a row the
   # transaction writes after its BEGIN. Nothing was applied and the
